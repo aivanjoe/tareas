@@ -906,6 +906,7 @@
     if (!odConnected()) return null;
     if (S.odState === 'syncing') { odAgain = true; return null; }
     clearTimeout(odTimer);
+    odProgramado = false;
     S.odState = 'syncing';
     renderSyncState();
     let res = null;
@@ -1020,7 +1021,27 @@
     if (!odConnected() || S.odState === 'login') return;
     if (S.odState === 'syncing') { odAgain = true; return; }
     clearTimeout(odTimer);
+    odProgramado = true;
     odTimer = setTimeout(() => syncDatos(), 1500);
+  }
+  let odProgramado = false;
+
+  // Antes de apuntar algo nuevo (gasto, pago, repostaje) se trae lo de OneDrive si la copia tiene más de
+  // 2 minutos: así no se repite lo que ya se apuntó en otro dispositivo. Es lo único que sincroniza sin
+  // pulsar Sincronizar, y solo porque vas a escribir. Con la sesión caducada o sin red, sigue con lo que hay.
+  const OD_FRESCO_MS = 2 * 60000;
+  async function conDatosAlDia(fn) {
+    if (odConnected() && S.odState !== 'login' && navigator.onLine !== false && (!S.od.syncedAt || Date.now() - S.od.syncedAt > OD_FRESCO_MS)) {
+      const aviso = setTimeout(() => toast('Trayendo lo último de OneDrive…'), 400);
+      const espera = ms => new Promise(r => setTimeout(r, ms));
+      const sync = (async () => {
+        while (S.odState === 'syncing') await espera(200);
+        if (!S.od.syncedAt || Date.now() - S.od.syncedAt > OD_FRESCO_MS) await syncDatos();
+      })().catch(() => null);
+      await Promise.race([sync, espera(8000)]); // si OneDrive tarda, no te deja esperando
+      clearTimeout(aviso);
+    }
+    fn();
   }
 
   // Pendiente de subir (sin contar la auditoría, que viaja con el siguiente cambio o sincronización)
@@ -2119,6 +2140,7 @@
 
   // Cabecera: cuándo se sincronizó la fuente de esta pantalla y, si alguna conexión necesita
   // atención (reconectar o error), un aviso que se puede pulsar
+  const VIEJO_MS = 12 * 3600000; // aviso de copia vieja en la cabecera
   function renderSyncState() {
     const busy = S.syncing || S.odState === 'syncing' || S.plState === 'syncing' || S.ggState === 'syncing' || S.calState === 'syncing' || S.ntState === 'syncing';
     const v = S.ui.view;
@@ -2132,10 +2154,20 @@
     if (ggConnected() && (S.ggState === 'login' || (S.calPendiente && !ggTokenOk()))) warns.push(['Google', 'login', ggLogin]);
     else if (ggConnected() && S.ggState === 'error') warns.push(['Google', 'error', ggRefresh]);
     if (calReady() && S.calState === 'error') warns.push(['Calendario', 'error', openSettings]);
+    // Copia vieja: en las pantallas de datos de OneDrive y en Trabajo, si hace más de 12 h que no se
+    // sincroniza (o quedaron cambios sin subir), aviso en rojo; pulsándolo, sincroniza
+    const sincronizar = () => document.getElementById('syncBtn').click();
+    const desde = ts => { const r = relTime(ts); return r === 'nunca' ? 'nunca sincronizado' : 'sin sincronizar ' + (r === 'ayer' ? 'desde ayer' : 'desde ' + r); };
+    if (!busy && (v === 'gastos' || v === 'consumos' || v === 'contactos') && odConnected() && S.odState === 'idle') {
+      if (odPending() && !odProgramado) warns.push(['OneDrive', 'viejo', sincronizar, 'cambios sin subir']);
+      else if (!S.od.syncedAt || Date.now() - S.od.syncedAt > VIEJO_MS) warns.push(['OneDrive', 'viejo', sincronizar, desde(S.od.syncedAt)]);
+    }
+    if (!busy && v === 'trabajo' && plConnected() && S.plState === 'idle' && (!S.pl.syncedAt || Date.now() - S.pl.syncedAt > VIEJO_MS)) warns.push(['Planner', 'viejo', sincronizar, desde(S.pl.syncedAt)]);
     const w = document.getElementById('syncWarn');
     w.hidden = !warns.length;
-    w.replaceChildren(...warns.map(([name, st, fn]) => h('button', { type: 'button', class: 'warn-pill', onclick: st === 'login' || name === 'Notas' ? () => fn() : openSettings, title: st === 'login' ? 'Pulsa para volver a conectar' : 'Revisa la conexión en Ajustes' },
-      name + (st === 'login' ? ': reconectar' : ': error'))));
+    w.replaceChildren(...warns.map(([name, st, fn, txt]) => h('button', { type: 'button', class: 'warn-pill', onclick: st === 'login' || st === 'viejo' || name === 'Notas' ? () => fn() : openSettings,
+      title: st === 'viejo' ? 'Pulsa para sincronizar' : st === 'login' ? 'Pulsa para volver a conectar' : 'Revisa la conexión en Ajustes' },
+      name + (st === 'viejo' ? ': ' + txt : st === 'login' ? ': reconectar' : ': error'))));
     const btn = document.getElementById('syncBtn');
     btn.disabled = busy;
     btn.classList.toggle('is-syncing', busy);
@@ -4303,6 +4335,8 @@
     let cur = id ? (S.datos.colecciones.contactos || {})[id] : null;
     if (id && !cur) { toast('Ese contacto ya no está.', 'error'); return; }
     if (!ggEnsureWrite({ edit: id || null, draft: draft || null })) return;
+    // Contacto nuevo: antes, la lista al día desde Google (así no se crea otra vez uno que ya está)
+    if (!id && !draft && ggTokenOk() && (!S.gg.syncedAt || Date.now() - S.gg.syncedAt > OD_FRESCO_MS)) await syncContactos().catch(() => null);
     if (cur && !cur.etag) {
       // Datos guardados por una versión anterior de la app: se releen antes de editar
       await syncContactos();
@@ -5097,7 +5131,8 @@
     saveDatos();
   }
 
-  function openGasto(id) {
+  function openGasto(id, alDia) {
+    if (!id && !alDia) return conDatosAlDia(() => openGasto(null, true));
     const cur = id ? (S.datos.colecciones.gastos || {})[id] : null;
     const st = {
       periodicidad: cur && (PERIODOS[cur.periodicidad] || cur.periodicidad === 'personalizado') ? cur.periodicidad : 'mensual',
@@ -5143,6 +5178,8 @@
       if (!(imp >= 0)) { toast('Pon un importe válido.', 'error'); importe.focus(); return; }
       if (!(d >= 1 && d <= 31)) { toast('El día debe estar entre 1 y 31.', 'error'); dia.focus(); return; }
       if (!st.meses.length) { toast('Marca al menos un mes de cobro.', 'error'); return; }
+      const igual = !cur && gastos().find(g => normName(g.concepto) === normName(c));
+      if (igual && !confirm('Ya tienes un gasto «' + igual.concepto + '»' + (igual.activo === false ? ' (pausado)' : '') + '. ¿Crear otro igual?')) return;
       const rec = Object.assign({}, cur, {
         id: cur ? cur.id : 'g-' + uid(), concepto: c, proveedor: proveedor.value.trim(), categoria: categoria.value,
         importe: Math.round(imp * 100) / 100, periodicidad: st.periodicidad, meses: st.meses.slice(), dia: d,
@@ -5186,7 +5223,8 @@
     if (!cur) setTimeout(() => concepto.focus(), 50);
   }
 
-  function openPago(gastoId) {
+  function openPago(gastoId, alDia) {
+    if (!alDia) return conDatosAlDia(() => openPago(gastoId, true));
     const lista = gastos().sort((a, b) => a.concepto.localeCompare(b.concepto, 'es'));
     if (!lista.length) { toast('Primero crea un gasto.', 'error'); return; }
     const sel = h('select', { class: 'select', id: 'pgGasto' }, lista.map(g => h('option', { value: g.id, selected: g.id === gastoId }, g.concepto + (g.activo === false ? ' (pausado)' : ''))));
@@ -5218,6 +5256,10 @@
       if (!(imp >= 0)) { toast('Pon un importe válido.', 'error'); importe.focus(); return; }
       if (!isYmd(fecha.value)) { toast('Pon una fecha válida.', 'error'); fecha.focus(); return; }
       const cantidad = Math.round(imp * 100) / 100;
+      // ¿Ya está pagado este vencimiento? (un pago del mismo gasto a menos de 20 días)
+      const dia = f => Date.parse(f + 'T00:00:00Z') / 86400000;
+      const ya = Object.values(S.datos.colecciones.pagos || {}).find(p => p.gastoId === g.id && isYmd(p.fecha) && Math.abs(dia(p.fecha) - dia(fecha.value)) < 20);
+      if (ya && !confirm('Ya hay un pago de «' + g.concepto + '» el ' + fmtDay(Date.parse(ya.fecha + 'T00:00:00Z')) + ' (' + fmtEur(ya.importe) + '). ¿Registrar otro?')) return;
       putRecord('pagos', { id: 'pg-' + uid(), gastoId: g.id, concepto: g.concepto, categoria: g.categoria || 'Otros', fecha: fecha.value, importe: cantidad, notas: notas.value.trim() });
       const fijo = !alcanceBox.hidden && alcance === 'fijo';
       if (fijo) putRecord('gastos', Object.assign({}, g, { importe: cantidad }));
@@ -5652,7 +5694,8 @@
     return { litros, coste };
   }
 
-  function openRepostaje(id) {
+  function openRepostaje(id, alDia) {
+    if (!id && !alDia) return conDatosAlDia(() => openRepostaje(null, true));
     const cur = id ? (S.datos.colecciones.repostajes || {})[id] : null;
     const inp = (idAttr, attrs) => h('input', Object.assign({ class: 'input', id: idAttr, autocomplete: 'off' }, attrs));
     const fecha = inp('rFecha', { type: 'date', value: cur ? cur.fecha : todayYmd(), max: todayYmd() });
@@ -5687,6 +5730,8 @@
           toast('Esos km no cuadran con los de otros repostajes: revisa la fecha o los km.', 'error'); km.focus(); return;
         }
       }
+      const igual = !cur && repostajes().find(r => r.fecha === fecha.value && Math.abs((r.importe || 0) - e) < 0.005);
+      if (igual && !confirm('Ya hay un repostaje el ' + fmtDay(Date.parse(igual.fecha + 'T00:00:00Z')) + ' de ' + fmtEur(igual.importe) + '. ¿Apuntar otro?')) return;
       const rec = { id: recId, fecha: fecha.value, litros: Math.round(l * 100) / 100, importe: Math.round(e * 100) / 100, lleno: lleno.checked, km: k,
         gasolinera: gasolinera.value.trim(), notas: notas.value.trim() };
       S.datos.colecciones.repostajes = Object.assign({}, S.datos.colecciones.repostajes, { [recId]: rec });
